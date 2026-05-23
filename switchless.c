@@ -51,6 +51,7 @@
 #define RESET_DEBOUNCE      50
 #define RESET_SHORT         500
 #define RESET_CYCLE         1000
+#define COMBO_HELD          62500
 
 /* Reset port(s) and pins */
 #define RESET_IN_PORT       PORTA
@@ -243,6 +244,17 @@ unsigned char mode_mask[MODE_PORTS];
 unsigned char current_mode = 0;
 unsigned char displayed_mode = 0;
 
+#if defined CONSOLE_MEGA_DRIVE
+/* Mega Drive controller port 1 wiring:
+ * - Controller pin 6 (button data) -> RA4
+ * - Controller pin 9 (button data) -> RA5
+ */
+#define MD_DATA_PORT        PORTA
+#define MD_DATA_START_B     (1 << 4)
+#define MD_DATA_A_C         (1 << 5)
+#define MD_DATA_MASK        (MD_DATA_START_B | MD_DATA_A_C)
+#endif
+
 /*
  * Save current state to EEPROM.
  */
@@ -324,8 +336,13 @@ void set_mode(unsigned char m) {
 }
 
 void reset_console(void) {
+    int i = 0;
+
+    /* Start reset feedback immediately: first LED-off overlaps reset hold. */
+    set_led_colour(LED_OFF);
+
     /* Assert the reset signal. */
-    if( RESET_IN_PORT & RESET_ACTIVE_HIGH ) {
+    if( (RESET_IN_PORT & RESET_ACTIVE_HIGH) ) {
         RESET_OUT_PORT |= RESET_OUT;
     }
     else {
@@ -343,20 +360,70 @@ void reset_console(void) {
     else {
         RESET_OUT_PORT |= RESET_OUT;
     }
+
+    /* Complete remaining reset feedback timing (total 1.5s: off/on x3). */
+    set_led_mode(displayed_mode);
+    __delay_ms(250);
+    for( i = 0 ; i < 2 ; i++ ) {
+        set_led_colour(LED_OFF);
+        __delay_ms(250);
+        set_led_mode(displayed_mode);
+        __delay_ms(250);
+    }
 }
 
 int reset_pressed(void) {
-    if( RESET_IN_PORT & RESET_ACTIVE_HIGH ) {
+    if( (RESET_IN_PORT & RESET_ACTIVE_HIGH) ) {
         return (RESET_IN_PORT & RESET_IN) ? 1 : 0;
     }
     return (RESET_IN_PORT & RESET_IN) ? 0 : 1;
 }
 
+#if defined CONSOLE_MEGA_DRIVE
+/* Returns 1 if controller lines indicate both currently selected buttons low. */
+int combo_sample_active(void) {
+    if( (MD_DATA_PORT & MD_DATA_MASK) == 0 ) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Detect is the defined IGR combo is held for COMBO_HELD. */
+int igr_combo_pressed(void) {
+    /* IGR stands for In Game Reset. */
+    /* Track the number of cycles the combo has been held. */
+    /* We intend for this combo to be Start + A + B + C, but the difference */
+    /* between Start + A and B + C is that the TH (Select) line is low. */
+    /* During a normal game, the genesis pulls TH low about 1/1000 of the time. */
+    /* Any particular poll here may or may not observe TH low, so we do it as */
+    /* often as possible to make it statistically unlikely to have never observed TH low. */
+    /* ALSO, in Master System mode, TH is never pulled low. */
+    /* So, in Master System mode, the combo will only be B + C (or 1 + 2 as they are labeled */
+    /* on a Master System controller)*/
+    /* Ideally we would just poll TH and ensure that we've seen it low, but that would mean */
+    /* that IGR would not be detected in Master System mode. */
+    unsigned long waiting_cycles = 0;
+
+    while( combo_sample_active() ) {
+        if( waiting_cycles >= (unsigned long)COMBO_HELD ) {
+            return 1;
+        }
+
+        waiting_cycles += 1;
+    }
+
+    return 0;
+}
+#endif
+
 void init_chip(void) {
     int p = 0;
     int m = 0;
 
+    #if defined CONSOLE_MEGA_DRIVE
     CMCON = 0x07; /* Disable comparator */
+    TRISA |= (1 << 4) | (1 << 5); /* RA4 and RA5 set as inputs */
+    #endif
 
     /* Calculate the bitmasks for the pins used for mode output, based on
      * configuration. This could be done at compile time but this way is easy
@@ -442,7 +509,7 @@ void main(void) {
                 else {
                     /* Whilst button is held, cycle through modes. */
                     while( reset_pressed() ) {
-                        while( reset_pressed() && waiting < RESET_CYCLE ) {
+                        while( ( reset_pressed() ) && waiting < RESET_CYCLE ) {
                             __delay_ms(100);
                             waiting += 100;
                         }
@@ -465,7 +532,17 @@ void main(void) {
                     __delay_ms(RESET_SHORT);
                 }
             }
+            waiting = 0;
+        } // end of reset_pressed() check
+        waiting = 0;
+        
+        #if defined CONSOLE_MEGA_DRIVE
+        /* Reset the console if the defined IGR combo is held for COMBO_HELD cycles. */
+        if( igr_combo_pressed() ) {
+            reset_console();
         }
-    }
-}
+        #endif
 
+        
+    } // end of while(1) loop
+}
